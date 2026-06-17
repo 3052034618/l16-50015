@@ -502,17 +502,20 @@ key1 = value1
 ["section.with.dots"]
 key2 = value2
 
-["section with \"quotes\""]
+["section with \\"quotes\\""]
 key3 = value3
 
 ["section-with-dash"]
 key4 = value4
 
-["parent.child section"]
+[parent."child section"]
 key5 = value5
 
-["nested.with \"quotes\".deeply"]
+["nested section"."deeply nested"]
 key6 = value6
+
+[a."b.c".d]
+key7 = value7
 '''
 
     print("原始配置:")
@@ -524,7 +527,7 @@ key6 = value6
     def print_sections(section, path=""):
         for name, sub in section.subsections.items():
             full_path = f"{path}.{name}" if path else name
-            print(f"  [{full_path}]")
+            print(f"  [{full_path}] (实际名称: {repr(name)})")
             for key in sub.key_order:
                 print(f"    {key} = {repr(sub.keys[key].value)}")
             print_sections(sub, full_path)
@@ -538,7 +541,14 @@ key6 = value6
     assert doc.get_section(['section with "quotes"']) is not None
     assert doc.get_section(["section-with-dash"]) is not None
     assert doc.get_section(["parent", "child section"]) is not None
-    assert doc.get_section(["nested", 'with "quotes"', "deeply"]) is not None
+    assert doc.get_section(["nested section", "deeply nested"]) is not None
+    assert doc.get_section(["a", "b.c", "d"]) is not None
+
+    # 验证带点号的整体引用不是嵌套
+    assert doc.get_section(["section", "with", "dots"]) is None, \
+        "整体被引号包裹的点号不应该是分隔符"
+    assert doc.get_section(["a", "b", "c", "d"]) is None, \
+        "被引号包裹的部分内的点号不应该是分隔符"
 
     # 序列化
     serialized = serialize_config(doc)
@@ -568,6 +578,86 @@ key6 = value6
     verify_sections(doc.root, doc2.root)
 
     print("\n✅ 特殊小节名往返测试通过")
+
+
+def test_special_combined_roundtrip():
+    """测试特殊键名和小节名的组合场景往返解析"""
+    test_section_separator("测试 17: 特殊键名+小节名组合往返")
+
+    config_text = '''# 全局配置
+"global.key" = global_value
+"global key with space" = 123
+
+["section.with.dots"]
+"key with spaces" = value1
+"key.with.dots" = value2
+"key=with=equals" = value3
+"key\\"with\\"quotes" = value4
+"key\\\\with\\\\backslash" = value5
+normal_key = value6
+
+["section with spaces"."nested.section"]
+"complex.key=name" = complex_value
+"array key" = [1, 2, 3]
+"table key" = { a = 1, b = 2 }
+'''
+
+    print("原始配置:")
+    print(config_text)
+
+    doc = parse_config(config_text)
+
+    # 验证全局键
+    print("\n全局键:")
+    for key in doc._global_key_order:
+        print(f"  '{key}' = {repr(doc._global_keys[key].value)}")
+
+    assert doc.get_value("global.key") == "global_value"
+    assert doc.get_value("global key with space") == 123
+
+    # 验证第一级小节
+    sec1 = doc.get_section(["section.with.dots"])
+    assert sec1 is not None
+    assert sec1.keys["key with spaces"].value == "value1"
+    assert sec1.keys["key.with.dots"].value == "value2"
+    assert sec1.keys["key=with=equals"].value == "value3"
+    assert sec1.keys['key"with"quotes'].value == "value4"
+    assert sec1.keys['key\\with\\backslash'].value == "value5"
+    assert sec1.keys["normal_key"].value == "value6"
+
+    # 验证嵌套小节
+    sec2 = doc.get_section(["section with spaces", "nested.section"])
+    assert sec2 is not None
+    assert sec2.keys["complex.key=name"].value == "complex_value"
+    assert sec2.keys["array key"].value == [1, 2, 3]
+    assert sec2.keys["table key"].value == {"a": 1, "b": 2}
+
+    # 序列化
+    serialized = serialize_config(doc)
+    print("\n序列化结果:")
+    print(serialized)
+
+    # 再次解析
+    doc2 = parse_config(serialized)
+
+    print("\n再次解析后验证:")
+    print(f"  global.key: {doc2.get_value('global.key')}")
+    print(f"  global key with space: {doc2.get_value('global key with space')}")
+
+    sec1_2 = doc2.get_section(["section.with.dots"])
+    assert sec1_2 is not None
+    for key in sec1.keys:
+        assert key in sec1_2.keys, f"键 '{key}' 丢失"
+        assert sec1.keys[key].value == sec1_2.keys[key].value, f"键 '{key}' 的值不一致"
+        print(f"  section.with.dots['{key}'] = {repr(sec1_2.keys[key].value)}")
+
+    sec2_2 = doc2.get_section(["section with spaces", "nested.section"])
+    assert sec2_2 is not None
+    assert sec2_2.keys["complex.key=name"].value == "complex_value"
+    assert sec2_2.keys["array key"].value == [1, 2, 3]
+    assert sec2_2.keys["table key"].value == {"a": 1, "b": 2}
+
+    print("\n✅ 特殊键名+小节名组合往返测试通过")
 
 
 def test_duplicate_section_strategies():
@@ -711,6 +801,164 @@ def test_dict_to_config():
     print("\n✅ 字典转配置测试通过")
 
 
+def test_multiline_arrays():
+    """测试多行数组解析"""
+    test_section_separator("测试 18: 多行数组解析")
+
+    config_text = """[test]
+simple = [
+    1,
+    2,
+    3
+]
+
+strings = [
+    "apple",
+    "banana",
+    "cherry"
+]
+
+nested = [
+    [1, 2],
+    [3, 4]
+]
+
+with_comments = [
+    1,
+    2,  # 行内注释
+    3
+]
+
+empty = []
+
+single_line = [1, 2, 3]
+"""
+
+    print("输入配置:")
+    print(config_text)
+
+    doc = parse_config(config_text)
+    section = doc.get_section(["test"])
+
+    print("\n解析结果:")
+    for key in section.key_order:
+        val = section.keys[key]
+        print(f"  {key:20s} = {repr(val.value)}")
+
+    assert section.keys["simple"].value == [1, 2, 3]
+    assert section.keys["strings"].value == ["apple", "banana", "cherry"]
+    assert section.keys["nested"].value == [[1, 2], [3, 4]]
+    assert section.keys["with_comments"].value == [1, 2, 3]
+    assert section.keys["empty"].value == []
+    assert section.keys["single_line"].value == [1, 2, 3]
+
+    # 验证往返
+    serialized = serialize_config(doc)
+    print("\n序列化结果（单行数组）:")
+    print(serialized)
+
+    doc2 = parse_config(serialized)
+    section2 = doc2.get_section(["test"])
+    for key in section.key_order:
+        assert section.keys[key].value == section2.keys[key].value
+
+    print("\n✅ 多行数组解析测试通过")
+
+
+def test_multiline_inline_tables():
+    """测试多行内联表解析"""
+    test_section_separator("测试 19: 多行内联表解析")
+
+    config_text = """[test]
+simple = {
+    a = 1,
+    b = 2,
+    c = 3
+}
+
+nested = {
+    x = 10,
+    y = {
+        z = 20,
+        w = 30
+    }
+}
+
+with_array = {
+    name = "test",
+    items = [1, 2, 3]
+}
+
+empty = {}
+
+single_line = { key = value }
+"""
+
+    print("输入配置:")
+    print(config_text)
+
+    doc = parse_config(config_text)
+    section = doc.get_section(["test"])
+
+    print("\n解析结果:")
+    for key in section.key_order:
+        val = section.keys[key]
+        print(f"  {key:15s} = {repr(val.value)}")
+
+    assert section.keys["simple"].value == {"a": 1, "b": 2, "c": 3}
+    assert section.keys["nested"].value == {"x": 10, "y": {"z": 20, "w": 30}}
+    assert section.keys["with_array"].value == {"name": "test", "items": [1, 2, 3]}
+    assert section.keys["empty"].value == {}
+    assert section.keys["single_line"].value == {"key": "value"}
+
+    print("\n✅ 多行内联表解析测试通过")
+
+
+def test_serialization_format_options():
+    """测试序列化格式选项"""
+    test_section_separator("测试 20: 序列化格式选项")
+
+    data = {
+        "numbers": [1, 2, 3, 4, 5, 6, 7, 8],
+        "short_array": [1, 2, 3],
+        "table": {"a": 1, "b": 2, "c": 3, "d": 4},
+        "small_table": {"x": 1, "y": 2},
+    }
+
+    doc = dict_to_config(data)
+
+    print("单行数组 + 单行内联表（默认）:")
+    print(serialize_config(doc, array_style="single-line", inline_table_style="single-line"))
+    print()
+
+    print("多行数组:")
+    print(serialize_config(doc, array_style="multi-line"))
+    print()
+
+    print("自动模式数组（阈值 5）:")
+    print(serialize_config(doc, array_style="auto", array_multiline_threshold=5))
+    print()
+
+    print("多行内联表:")
+    print(serialize_config(doc, inline_table_style="multi-line"))
+    print()
+
+    print("自定义缩进（4 空格）:")
+    print(serialize_config(doc, indent=4, array_style="multi-line"))
+    print()
+
+    # 验证多行数组的往返
+    multi_arr = serialize_config(doc, array_style="multi-line", inline_table_style="multi-line")
+    doc_parsed = parse_config(multi_arr)
+    result = config_to_dict(doc_parsed)
+    assert result["numbers"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert result["short_array"] == [1, 2, 3]
+    assert result["table"] == {"a": 1, "b": 2, "c": 3, "d": 4}
+    assert result["small_table"] == {"x": 1, "y": 2}
+
+    print("✅ 序列化格式选项测试通过")
+
+
 def test_parse_errors():
     """测试解析错误"""
     test_section_separator("测试 13: 解析错误处理")
@@ -757,7 +1005,11 @@ def run_all_tests():
         test_special_cases,
         test_special_key_names_roundtrip,
         test_special_section_names_roundtrip,
+        test_special_combined_roundtrip,
         test_duplicate_section_strategies,
+        test_multiline_arrays,
+        test_multiline_inline_tables,
+        test_serialization_format_options,
         test_dict_to_config,
         test_parse_errors,
     ]

@@ -108,25 +108,33 @@ class ConfigParser:
         self._line_number: int = 0
 
     def parse(self, text: str) -> ConfigDocument:
-        """解析配置文本为 ConfigDocument"""
+        """解析配置文本为 ConfigDocument
+
+        支持多行数组和多行内联表，当检测到不完整的括号结构时会自动续行。
+        """
         self._doc = ConfigDocument()
         self._current_section_path = []
         self._line_number = 0
 
         lines = text.split("\n")
+        total_lines = len(lines)
         pending_comment: Optional[Comment] = None
+        line_index = 0
 
-        for line in lines:
-            self._line_number += 1
+        while line_index < total_lines:
+            self._line_number = line_index + 1
+            line = lines[line_index]
             stripped = line.strip()
 
             if not stripped:
                 pending_comment = None
+                line_index += 1
                 continue
 
             if self._is_comment(stripped):
                 comment_text = self._extract_comment(stripped)
                 pending_comment = Comment(text=comment_text, inline=False)
+                line_index += 1
                 continue
 
             section_match = re.match(r'^\[(.+?)\]\s*$', stripped)
@@ -136,32 +144,38 @@ class ConfigParser:
                 self._current_section_path = section_path
                 self._handle_section(section_path, pending_comment)
                 pending_comment = None
+                line_index += 1
                 continue
 
-            key_value_match = re.match(r'^(.+?)\s*=\s*(.+?)\s*$', stripped)
-            if key_value_match:
-                raw_key, value_str = self._split_key_value(stripped)
+            if '=' in stripped:
+                raw_key, value_part = self._split_key_value(stripped)
                 key = self._unquote_key_name(raw_key)
-                value_str = value_str.strip()
 
-                inline_comment = None
-                comment_pos = self._find_comment_position(value_str)
-                if comment_pos is not None:
-                    comment_text = value_str[comment_pos + 1:].strip()
-                    value_str = value_str[:comment_pos].strip()
-                    inline_comment = Comment(text=comment_text, inline=True)
+                value_str, end_line, inline_comment = self._read_value(
+                    lines, line_index, value_part.strip()
+                )
 
-                value, value_type = self._parse_value(value_str)
+                self._line_number = end_line
+
+                try:
+                    value, value_type = self._parse_value(value_str)
+                except ConfigParseError as e:
+                    raise ConfigParseError(
+                        f"第 {line_index + 1} 行开始的值解析错误: {e}"
+                    ) from e
+
+                comment = inline_comment if inline_comment else pending_comment
 
                 config_value = ConfigValue(
                     value=value,
                     value_type=value_type,
-                    comment=inline_comment if inline_comment else pending_comment,
+                    comment=comment,
                     raw_value=value_str,
                 )
 
                 self._add_key_value(key, config_value)
                 pending_comment = None
+                line_index = end_line
                 continue
 
             raise ConfigParseError(
@@ -169,6 +183,147 @@ class ConfigParser:
             )
 
         return self._doc
+
+    def _read_value(
+        self,
+        lines: List[str],
+        start_line_index: int,
+        first_line_value: str,
+    ) -> Tuple[str, int, Optional[Comment]]:
+        """读取值，支持多行数组和多行内联表
+
+        返回: (完整值字符串, 结束行号(1-based), 行内注释)
+        """
+        value_str = first_line_value
+        end_line = start_line_index
+        inline_comment = None
+
+        bracket_level = self._count_bracket_level(value_str)
+        if bracket_level <= 0:
+            comment_pos = self._find_comment_position(value_str)
+            if comment_pos is not None:
+                comment_text = value_str[comment_pos + 1:].strip()
+                value_str = value_str[:comment_pos].strip()
+                inline_comment = Comment(text=comment_text, inline=True)
+            return value_str, start_line_index + 1, inline_comment
+
+        current_line_index = start_line_index + 1
+        total_lines = len(lines)
+
+        while current_line_index < total_lines and bracket_level > 0:
+            end_line = current_line_index
+            line = lines[current_line_index].strip()
+
+            if not line:
+                current_line_index += 1
+                continue
+
+            if self._is_comment(line):
+                current_line_index += 1
+                continue
+
+            comment_pos_in_line = self._find_comment_position_in_line(line)
+            line_without_comment = line[:comment_pos_in_line].strip() if comment_pos_in_line is not None else line
+
+            new_bracket_level = self._count_bracket_level(value_str + " " + line_without_comment)
+
+            if new_bracket_level <= 0:
+                bracket_level = new_bracket_level
+                comment_pos = self._find_comment_position_from_end(value_str + " " + line)
+                if comment_pos is not None:
+                    comment_text = (value_str + " " + line)[comment_pos + 1:].strip()
+                    value_str = (value_str + " " + line)[:comment_pos].strip()
+                    inline_comment = Comment(text=comment_text, inline=True)
+                else:
+                    value_str += " " + line
+                break
+            else:
+                value_str += " " + line_without_comment
+                bracket_level = new_bracket_level
+
+            current_line_index += 1
+
+        if bracket_level > 0:
+            open_char = '[' if value_str.lstrip().startswith('[') else '{'
+            close_char = ']' if open_char == '[' else '}'
+            raise ConfigParseError(
+                f"第 {start_line_index + 1} 行开始的{'数组' if open_char == '[' else '内联表'} "
+                f"缺少闭合的 '{close_char}'，到第 {end_line + 1} 行仍未匹配"
+            )
+
+        return value_str.strip(), end_line + 1, inline_comment
+
+    def _find_comment_position_in_line(self, text: str) -> Optional[int]:
+        """在单行中查找注释位置（用于多行结构的中间行）
+
+        规则：只要不在引号内部的注释符号，就是注释开始。
+        不考虑括号深度，因为在多行数组/表内部，注释应该被忽略。
+        """
+        in_single_quote = False
+        in_double_quote = False
+
+        for i, ch in enumerate(text):
+            if ch == "'" and not in_double_quote:
+                in_single_quote = not in_single_quote
+            elif ch == '"' and not in_single_quote:
+                if i == 0 or text[i - 1] != '\\':
+                    in_double_quote = not in_double_quote
+            elif ch in self.comment_prefixes and not in_single_quote and not in_double_quote:
+                return i
+
+        return None
+
+    def _count_bracket_level(self, text: str) -> int:
+        """计算括号层级（正数表示未闭合的左括号数）"""
+        in_single_quote = False
+        in_double_quote = False
+        level = 0
+
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch == "'" and not in_double_quote:
+                in_single_quote = not in_single_quote
+            elif ch == '"' and not in_single_quote:
+                in_double_quote = not in_double_quote
+                if i > 0 and text[i - 1] == '\\':
+                    pass
+            elif ch == '\\' and in_double_quote:
+                i += 1
+                continue
+            elif not in_single_quote and not in_double_quote:
+                if ch in '[{':
+                    level += 1
+                elif ch in ']}':
+                    level -= 1
+            i += 1
+
+        return level
+
+    def _find_comment_position_from_end(self, text: str) -> Optional[int]:
+        """从后往前查找注释位置，用于多行值的尾部注释"""
+        in_single_quote = False
+        in_double_quote = False
+        bracket_level = 0
+
+        for i, ch in enumerate(text):
+            if ch == "'" and not in_double_quote:
+                in_single_quote = not in_single_quote
+            elif ch == '"' and not in_single_quote:
+                if i == 0 or text[i - 1] != '\\':
+                    in_double_quote = not in_double_quote
+            elif ch == '[' and not in_single_quote and not in_double_quote:
+                bracket_level += 1
+            elif ch == ']' and not in_single_quote and not in_double_quote:
+                bracket_level -= 1
+            elif ch == '{' and not in_single_quote and not in_double_quote:
+                bracket_level += 1
+            elif ch == '}' and not in_single_quote and not in_double_quote:
+                bracket_level -= 1
+            elif ch in self.comment_prefixes and not in_single_quote and not in_double_quote and bracket_level == 0:
+                return i
+
+        return None
 
     def _is_comment(self, line: str) -> bool:
         """判断是否为注释行"""
@@ -206,81 +361,67 @@ class ConfigParser:
         return None
 
     def _parse_section_path(self, path_str: str) -> List[str]:
-        """解析小节路径，支持点号分隔和部分引用
+        """解析小节路径，严格遵循 TOML 引用规则
 
-        支持的语法:
-        - [parent.child] → ['parent', 'child']
-        - [parent."child section"] → ['parent', 'child section']
-        - ["section.with.dots"] → ['section.with.dots']  (只有点号，无空格，整体引用)
-        - ["section with spaces"] → ['section with spaces']  (有空格，无点号)
-        - ["parent.child section"] → ['parent', 'child section']  (有点号和空格，分割)
-        - ["nested.with \"quotes\".deeply"] → ['nested', 'with "quotes"', 'deeply']  (有引号和点号，分割)
-        - [a."b.c".d] → ['a', 'b.c', 'd']  (部分引用)
+        TOML 引用规则:
+        - 未被引号包裹的点号是层级分隔符
+        - 双引号 "..." 支持转义字符 (\n, \t, \", \\, etc.)
+        - 单引号 '...' 是字面量字符串，不支持转义
+        - 每一级可以独立选择是否加引号
+        - 只要被引号包裹，里面的点号就不是分隔符
+
+        示例:
+        [parent.child]              → ['parent', 'child']
+        [parent."child section"]    → ['parent', 'child section']
+        ["a.b.c"]                   → ['a.b.c']  (整体引用，点号不是分隔符)
+        [a."b.c".d]                 → ['a', 'b.c', 'd']
+        ["path.with \\backslash"]   → ['path.with \backslash']
+        [''.key]                    → ['', 'key']  (空字符串小节名)
         """
         path_str = path_str.strip()
-
-        if len(path_str) >= 2 and path_str[0] == path_str[-1] and path_str[0] in ('"', "'"):
-            quote_char = path_str[0]
-            inner = path_str[1:-1]
-            if quote_char == '"':
-                inner = self._unescape_string(inner)
-
-            has_space = ' ' in inner or '\t' in inner
-            has_internal_quotes = '"' in inner or "'" in inner
-
-            if not has_space and not has_internal_quotes:
-                return [inner]
-
-            return self._split_section_path_by_dots(inner)
-
-        return self._parse_section_path_parts(path_str)
-
-    def _split_section_path_by_dots(self, text: str) -> List[str]:
-        """按点号分割小节路径，每个部分作为原始文本"""
-        parts = []
-        current = ""
-
-        for ch in text:
-            if ch == '.':
-                if current:
-                    parts.append(current.strip())
-                current = ""
-            else:
-                current += ch
-
-        if current.strip():
-            parts.append(current.strip())
-
-        return parts
-
-    def _parse_section_path_parts(self, path_str: str) -> List[str]:
-        """解析小节路径为多个部分"""
         parts = []
         current = ""
         in_single_quote = False
         in_double_quote = False
-        current_quoted = False
+        current_has_quotes = False
 
-        for ch in path_str:
+        i = 0
+        while i < len(path_str):
+            ch = path_str[i]
+
             if ch == "'" and not in_double_quote:
                 in_single_quote = not in_single_quote
-                current_quoted = True
+                current_has_quotes = True
                 current += ch
+                i += 1
             elif ch == '"' and not in_single_quote:
                 in_double_quote = not in_double_quote
-                current_quoted = True
+                current_has_quotes = True
                 current += ch
+                i += 1
+            elif ch == '\\' and in_double_quote and i + 1 < len(path_str):
+                current += ch
+                current += path_str[i + 1]
+                i += 2
             elif ch == '.' and not in_single_quote and not in_double_quote:
                 part = current.strip()
-                if part:
-                    parts.append(self._unquote_section_name(part))
+                if current_has_quotes:
+                    part = self._unquote_section_name(part)
+                parts.append(part)
                 current = ""
-                current_quoted = False
+                current_has_quotes = False
+                i += 1
             else:
                 current += ch
+                i += 1
 
-        if current.strip():
-            parts.append(self._unquote_section_name(current.strip()))
+        if current.strip() or current_has_quotes:
+            part = current.strip() if not current_has_quotes else current
+            if current_has_quotes:
+                part = self._unquote_section_name(part)
+            elif part:
+                part = part.strip()
+            parts.append(part)
 
         return parts
 
@@ -618,7 +759,25 @@ class ConfigParser:
 
 
 class ConfigSerializer:
-    """配置文件序列化器"""
+    """配置文件序列化器
+
+    格式选项:
+    - array_style: 数组格式
+        - "single-line": 单行数组 (默认)
+        - "multi-line": 多行数组，每个元素一行
+        - "auto": 根据数组长度自动选择
+    - array_multiline_threshold: 自动模式下转为多行的元素数量阈值
+    - inline_table_style: 内联表格式
+        - "single-line": 单行内联表 (默认)
+        - "multi-line": 多行内联表
+        - "expand": 展开为独立小节
+    - indent: 缩进空格数 (默认 2)
+    - preserve_comments: 是否保留注释
+    - sort_keys: 是否对键排序
+    - sort_sections: 是否对小节排序
+    - quote_strategy: 字符串引号策略
+    - comment_prefix: 注释前缀
+    """
 
     def __init__(
         self,
@@ -628,6 +787,10 @@ class ConfigSerializer:
         indent: int = 2,
         quote_strategy: str = "auto",
         comment_prefix: str = "# ",
+        array_style: str = "single-line",
+        array_multiline_threshold: int = 5,
+        inline_table_style: str = "single-line",
+        compact_arrays: bool = True,
     ):
         self.preserve_comments = preserve_comments
         self.sort_keys = sort_keys
@@ -635,6 +798,10 @@ class ConfigSerializer:
         self.indent = indent
         self.quote_strategy = quote_strategy
         self.comment_prefix = comment_prefix
+        self.array_style = array_style
+        self.array_multiline_threshold = array_multiline_threshold
+        self.inline_table_style = inline_table_style
+        self.compact_arrays = compact_arrays
 
     def serialize(self, doc: ConfigDocument) -> str:
         """将 ConfigDocument 序列化为配置文本"""
@@ -700,21 +867,129 @@ class ConfigSerializer:
     def _serialize_key_value(
         self, lines: List[str], key: str, value: ConfigValue, indent: int
     ):
-        """序列化键值对"""
+        """序列化键值对，支持多行数组和多行内联表"""
         indent_str = " " * indent
 
         if value.comment and self.preserve_comments and not value.comment.inline:
             lines.append(f"{indent_str}{self.comment_prefix}{value.comment.text}")
 
         key_str = self._quote_key(key)
-        serialized_value = self._serialize_value(value)
+
+        is_multiline_array = (
+            value.value_type == ValueType.ARRAY
+            and self._should_use_multiline_array(value.value)
+        )
+
+        is_multiline_table = (
+            value.value_type == ValueType.INLINE_TABLE
+            and self.inline_table_style == "multi-line"
+            and len(value.value) > 1
+        )
+
+        if is_multiline_array:
+            self._serialize_multiline_array(lines, key_str, value, indent)
+        elif is_multiline_table:
+            self._serialize_multiline_inline_table(lines, key_str, value, indent)
+        else:
+            serialized_value = self._serialize_value(value)
+            if value.comment and self.preserve_comments and value.comment.inline:
+                line = f"{indent_str}{key_str} = {serialized_value}  {self.comment_prefix}{value.comment.text}"
+            else:
+                line = f"{indent_str}{key_str} = {serialized_value}"
+            lines.append(line)
+
+    def _should_use_multiline_array(self, arr: List[Any]) -> bool:
+        """判断是否应该使用多行数组"""
+        if self.array_style == "single-line":
+            return False
+        if self.array_style == "multi-line":
+            return True
+        if self.array_style == "auto":
+            return len(arr) >= self.array_multiline_threshold
+        return False
+
+    def _serialize_multiline_array(
+        self, lines: List[str], key_str: str, value: ConfigValue, indent: int
+    ):
+        """序列化多行数组"""
+        indent_str = " " * indent
+        inner_indent = " " * (indent + self.indent)
+
+        arr = value.value
+        if not arr:
+            lines.append(f"{indent_str}{key_str} = []")
+            return
+
+        lines.append(f"{indent_str}{key_str} = [")
+
+        for i, item in enumerate(arr):
+            item_str = self._serialize_array_element(item)
+            comma = "," if i < len(arr) - 1 else ""
+            lines.append(f"{inner_indent}{item_str}{comma}")
 
         if value.comment and self.preserve_comments and value.comment.inline:
-            line = f"{indent_str}{key_str} = {serialized_value}  {self.comment_prefix}{value.comment.text}"
+            lines.append(f"{indent_str}]  {self.comment_prefix}{value.comment.text}")
         else:
-            line = f"{indent_str}{key_str} = {serialized_value}"
+            lines.append(f"{indent_str}]")
 
-        lines.append(line)
+    def _serialize_array_element(self, item: Any) -> str:
+        """序列化数组的单个元素"""
+        if isinstance(item, bool):
+            return "true" if item else "false"
+        elif isinstance(item, int):
+            return str(item)
+        elif isinstance(item, float):
+            return self._format_float(item)
+        elif isinstance(item, list):
+            return self._serialize_array(item)
+        elif isinstance(item, dict):
+            return self._serialize_inline_table(item)
+        elif item is None:
+            return "null"
+        else:
+            return self._serialize_string(str(item))
+
+    def _serialize_multiline_inline_table(
+        self, lines: List[str], key_str: str, value: ConfigValue, indent: int
+    ):
+        """序列化多行内联表"""
+        indent_str = " " * indent
+        inner_indent = " " * (indent + self.indent)
+
+        table = value.value
+        if not table:
+            lines.append(f"{indent_str}{key_str} = {{}}")
+            return
+
+        lines.append(f"{indent_str}{key_str} = {{")
+
+        items = list(table.items())
+        for i, (k, v) in enumerate(items):
+            key_str_item = self._quote_key(k)
+            val_str = self._serialize_raw_value(v)
+            comma = "," if i < len(items) - 1 else ""
+            lines.append(f"{inner_indent}{key_str_item} = {val_str}{comma}")
+
+        if value.comment and self.preserve_comments and value.comment.inline:
+            lines.append(f"{indent_str}}}  {self.comment_prefix}{value.comment.text}")
+        else:
+            lines.append(f"{indent_str}}}")
+
+    def _serialize_raw_value(self, value: Any) -> str:
+        """序列化原始值（不带 ConfigValue 包装）"""
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            return self._format_float(value)
+        if isinstance(value, list):
+            return self._serialize_array(value)
+        if isinstance(value, dict):
+            return self._serialize_inline_table(value)
+        return self._serialize_string(str(value))
 
     def _serialize_value(self, config_value: ConfigValue) -> str:
         """序列化单个值"""
@@ -894,13 +1169,33 @@ def serialize_config(
     sort_keys: bool = False,
     sort_sections: bool = False,
     quote_strategy: str = "auto",
+    indent: int = 2,
+    array_style: str = "single-line",
+    array_multiline_threshold: int = 5,
+    inline_table_style: str = "single-line",
 ) -> str:
-    """便捷函数：序列化配置文档"""
+    """便捷函数：序列化配置文档
+
+    Args:
+        doc: 配置文档对象
+        preserve_comments: 是否保留注释
+        sort_keys: 是否对键排序
+        sort_sections: 是否对小节排序
+        quote_strategy: 字符串引号策略 (auto/always/never)
+        indent: 缩进空格数
+        array_style: 数组格式 (single-line/multi-line/auto)
+        array_multiline_threshold: 自动模式下多行数组的元素数量阈值
+        inline_table_style: 内联表格式 (single-line/multi-line/expand)
+    """
     serializer = ConfigSerializer(
         preserve_comments=preserve_comments,
         sort_keys=sort_keys,
         sort_sections=sort_sections,
         quote_strategy=quote_strategy,
+        indent=indent,
+        array_style=array_style,
+        array_multiline_threshold=array_multiline_threshold,
+        inline_table_style=inline_table_style,
     )
     return serializer.serialize(doc)
 
