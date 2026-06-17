@@ -149,7 +149,6 @@ class ConfigParser:
 
             if '=' in stripped:
                 raw_key, value_part = self._split_key_value(stripped)
-                key = self._unquote_key_name(raw_key)
 
                 value_str, end_line, inline_comment = self._read_value(
                     lines, line_index, value_part.strip()
@@ -173,7 +172,7 @@ class ConfigParser:
                     raw_value=value_str,
                 )
 
-                self._add_key_value(key, config_value)
+                self._add_key_value(raw_key, config_value)
                 pending_comment = None
                 line_index = end_line
                 continue
@@ -564,28 +563,124 @@ class ConfigParser:
         return current
 
     def _add_key_value(self, key: str, value: ConfigValue):
-        """添加键值对到当前小节"""
-        if not self._current_section_path:
-            target = self._doc.root
-            key_order = self._doc._global_key_order
-            keys_dict = self._doc._global_keys
-        else:
-            target = self._ensure_section(self._current_section_path)
+        """添加键值对到当前小节，支持 dotted key"""
+        key_parts = self._parse_dotted_key_path(key)
+
+        if len(key_parts) > 1:
+            sub_section_path = self._current_section_path + key_parts[:-1]
+            actual_key = key_parts[-1]
+            target = self._ensure_section(sub_section_path)
             key_order = target.key_order
             keys_dict = target.keys
+        else:
+            actual_key = key_parts[0] if key_parts else key
+            if not self._current_section_path:
+                target = self._doc.root
+                key_order = self._doc._global_key_order
+                keys_dict = self._doc._global_keys
+            else:
+                target = self._ensure_section(self._current_section_path)
+                key_order = target.key_order
+                keys_dict = target.keys
 
-        if key in keys_dict:
+        if actual_key in keys_dict:
             if self.duplicate_strategy == DuplicateStrategy.ERROR:
                 raise ConfigParseError(
-                    f"第 {self._line_number} 行: 重复的键 '{key}'"
+                    f"第 {self._line_number} 行: 重复的键 '{actual_key}'"
                 )
             elif self.duplicate_strategy == DuplicateStrategy.OVERWRITE:
-                keys_dict[key] = value
+                keys_dict[actual_key] = value
             elif self.duplicate_strategy == DuplicateStrategy.MERGE:
-                self._merge_value(keys_dict, key, value)
+                self._merge_value(keys_dict, actual_key, value)
         else:
-            keys_dict[key] = value
-            key_order.append(key)
+            keys_dict[actual_key] = value
+            key_order.append(actual_key)
+
+    def _parse_dotted_key_path(self, key: str) -> List[str]:
+        """解析 dotted key 路径，遵循 TOML 引用规则"""
+        if len(key) >= 2:
+            if key[0] == key[-1] and key[0] in ('"', "'"):
+                quote_char = key[0]
+                fully_quoted = True
+                i = 1
+                escaped = False
+                while i < len(key) - 1:
+                    ch = key[i]
+                    if escaped:
+                        escaped = False
+                    elif ch == '\\' and quote_char == '"':
+                        escaped = True
+                    elif ch == quote_char:
+                        fully_quoted = False
+                        break
+                    i += 1
+                if fully_quoted and not escaped:
+                    return [self._unquote_key_name(key)]
+
+        parts: List[str] = []
+        current = []
+        i = 0
+        in_double_quote = False
+        in_single_quote = False
+        escaped = False
+
+        while i < len(key):
+            ch = key[i]
+
+            if escaped:
+                current.append(ch)
+                escaped = False
+                i += 1
+                continue
+
+            if in_double_quote:
+                if ch == '\\':
+                    escaped = True
+                    current.append(ch)
+                elif ch == '"':
+                    in_double_quote = False
+                    current.append(ch)
+                else:
+                    current.append(ch)
+                i += 1
+                continue
+
+            if in_single_quote:
+                if ch == "'":
+                    in_single_quote = False
+                    current.append(ch)
+                else:
+                    current.append(ch)
+                i += 1
+                continue
+
+            if ch == '"':
+                in_double_quote = True
+                current.append(ch)
+                i += 1
+                continue
+            if ch == "'":
+                in_single_quote = True
+                current.append(ch)
+                i += 1
+                continue
+
+            if ch == '.':
+                if current:
+                    parts.append(self._unquote_key_name(''.join(current)))
+                    current = []
+                i += 1
+                continue
+
+            current.append(ch)
+            i += 1
+
+        if current:
+            parts.append(self._unquote_key_name(''.join(current)))
+
+        if not parts:
+            parts = [key]
+        return parts
 
     def _merge_value(self, keys_dict: Dict[str, ConfigValue], key: str, new_value: ConfigValue):
         """合并重复键的值"""
@@ -791,6 +886,7 @@ class ConfigSerializer:
         array_multiline_threshold: int = 5,
         inline_table_style: str = "single-line",
         compact_arrays: bool = True,
+        expand_subsection_threshold: int = 3,
     ):
         self.preserve_comments = preserve_comments
         self.sort_keys = sort_keys
@@ -802,6 +898,7 @@ class ConfigSerializer:
         self.array_multiline_threshold = array_multiline_threshold
         self.inline_table_style = inline_table_style
         self.compact_arrays = compact_arrays
+        self.expand_subsection_threshold = expand_subsection_threshold
 
     def serialize(self, doc: ConfigDocument) -> str:
         """将 ConfigDocument 序列化为配置文本"""
@@ -814,24 +911,153 @@ class ConfigSerializer:
         global_keys_order = self._get_ordered_keys(
             doc._global_keys, doc._global_key_order, self.sort_keys
         )
-        for key in global_keys_order:
-            value = doc._global_keys[key]
-            self._serialize_key_value(lines, key, value, 0)
 
-        if global_keys_order and doc.root.subsections:
-            lines.append("")
+        expanded_global_sections = {}
+        expanded_global_keys = {}
 
-        section_order = self._get_ordered_keys(
-            doc.root.subsections, doc.root.subsection_order, self.sort_sections
-        )
-        for section_name in section_order:
-            section = doc.root.subsections[section_name]
-            self._serialize_section(lines, section, [section_name], 0)
+        if self.inline_table_style == "expand" or self.inline_table_style == "expand-dotted":
+            for key in global_keys_order:
+                value = doc._global_keys[key]
+                if value.value_type == ValueType.INLINE_TABLE:
+                    self._expand_inline_table(
+                        expanded_global_sections,
+                        expanded_global_keys,
+                        [],
+                        key,
+                        value,
+                    )
+                else:
+                    expanded_global_keys[key] = value
+
+            flat_global_keys = list(expanded_global_keys.keys())
+            for key in flat_global_keys:
+                self._serialize_key_value(lines, key, expanded_global_keys[key], 0, [], allow_dotted_key=True)
+
+            if flat_global_keys and (expanded_global_sections or doc.root.subsections):
+                lines.append("")
+        else:
+            for key in global_keys_order:
+                value = doc._global_keys[key]
+                self._serialize_key_value(lines, key, value, 0, [])
+
+            if global_keys_order and doc.root.subsections:
+                lines.append("")
+
+        if self.inline_table_style == "expand" or self.inline_table_style == "expand-dotted":
+            for section_name, (section_data, subsections) in expanded_global_sections.items():
+                temp_section = Section(name=section_name)
+                temp_section.keys = section_data
+                temp_section.subsections = subsections
+                temp_section.key_order = list(section_data.keys())
+                temp_section.subsection_order = list(subsections.keys())
+                if lines and lines[-1] != "":
+                    lines.append("")
+                self._serialize_section(
+                    lines, temp_section, [section_name], 0, expanded=True
+                )
+
+            section_order = self._get_ordered_keys(
+                doc.root.subsections, doc.root.subsection_order, self.sort_sections
+            )
+            for section_name in section_order:
+                section = doc.root.subsections[section_name]
+                if lines and lines[-1] != "":
+                    lines.append("")
+                self._serialize_section(lines, section, [section_name], 0, expanded=True)
+        else:
+            section_order = self._get_ordered_keys(
+                doc.root.subsections, doc.root.subsection_order, self.sort_sections
+            )
+            for section_name in section_order:
+                section = doc.root.subsections[section_name]
+                self._serialize_section(lines, section, [section_name], 0)
 
         return "\n".join(lines)
 
+    def _expand_inline_table(
+        self,
+        sections_out: Dict[str, Tuple[Dict[str, ConfigValue], Dict[str, Any]]],
+        keys_out: Dict[str, ConfigValue],
+        base_path: List[str],
+        current_key: str,
+        config_value: ConfigValue,
+    ):
+        """将内联表展开为小节或 dotted key"""
+        use_dotted = self.inline_table_style == "expand-dotted"
+        table_data = config_value.value
+
+        if use_dotted and len(table_data) <= self.expand_subsection_threshold:
+            for sub_key, sub_val in table_data.items():
+                full_key = f"{current_key}.{sub_key}" if current_key else sub_key
+                if isinstance(sub_val, dict):
+                    sub_config = ConfigValue(
+                        value=sub_val, value_type=ValueType.INLINE_TABLE,
+                        comment=None, raw_value=None,
+                    )
+                    self._expand_inline_table(
+                        sections_out, keys_out, base_path, full_key, sub_config,
+                    )
+                else:
+                    vt = self._infer_value_type(sub_val)
+                    keys_out[full_key] = ConfigValue(
+                        value=sub_val, value_type=vt, comment=None, raw_value=None,
+                    )
+        else:
+            section_keys: Dict[str, ConfigValue] = {}
+            section_subs: Dict[str, Any] = {}
+
+            for sub_key, sub_val in table_data.items():
+                if isinstance(sub_val, dict):
+                    sub_config = ConfigValue(
+                        value=sub_val, value_type=ValueType.INLINE_TABLE,
+                        comment=None, raw_value=None,
+                    )
+                    sub_sections = {}
+                    sub_keys = {}
+                    self._expand_inline_table(
+                        sub_sections, sub_keys, [], sub_key, sub_config,
+                    )
+                    if sub_keys:
+                        for k, v in sub_keys.items():
+                            if use_dotted:
+                                full_key = f"{sub_key}.{k}"
+                                section_keys[full_key] = v
+                            else:
+                                if sub_key not in section_subs:
+                                    section_subs[sub_key] = ({}, {})
+                                section_subs[sub_key][0][k] = v
+                    if sub_sections:
+                        for sk, (sv, ss) in sub_sections.items():
+                            if sub_key not in section_subs:
+                                section_subs[sub_key] = ({}, {})
+                            section_subs[sub_key][1][sk] = (sv, ss)
+                else:
+                    vt = self._infer_value_type(sub_val)
+                    section_keys[sub_key] = ConfigValue(
+                        value=sub_val, value_type=vt, comment=None, raw_value=None,
+                    )
+
+            sections_out[current_key] = (section_keys, section_subs)
+
+    def _infer_value_type(self, value: Any) -> ValueType:
+        """根据值内容推断 ValueType"""
+        if value is None:
+            return ValueType.NULL
+        if isinstance(value, bool):
+            return ValueType.BOOLEAN
+        if isinstance(value, int):
+            return ValueType.INTEGER
+        if isinstance(value, float):
+            return ValueType.FLOAT
+        if isinstance(value, list):
+            return ValueType.ARRAY
+        if isinstance(value, dict):
+            return ValueType.INLINE_TABLE
+        return ValueType.STRING
+
     def _serialize_section(
-        self, lines: List[str], section: Section, path: List[str], depth: int
+        self, lines: List[str], section: Section, path: List[str], depth: int,
+        expanded: bool = False,
     ):
         """序列化一个小节"""
         if section.comment and self.preserve_comments:
@@ -843,20 +1069,83 @@ class ConfigSerializer:
         key_order = self._get_ordered_keys(
             section.keys, section.key_order, self.sort_keys
         )
-        for key in key_order:
-            value = section.keys[key]
-            self._serialize_key_value(lines, key, value, depth + self.indent)
 
-        subsection_order = self._get_ordered_keys(
-            section.subsections, section.subsection_order, self.sort_sections
-        )
-        for sub_name in subsection_order:
-            if key_order or any(
-                s.keys or s.subsections for s in section.subsections.values()
-            ):
+        if expanded or self.inline_table_style in ("expand", "expand-dotted"):
+            expanded_section_keys: Dict[str, ConfigValue] = {}
+            expanded_subs: Dict[str, Section] = {}
+
+            for key in key_order:
+                value = section.keys[key]
+                if value.value_type == ValueType.INLINE_TABLE:
+                    use_dotted = self.inline_table_style == "expand-dotted"
+                    if use_dotted and len(value.value) <= self.expand_subsection_threshold:
+                        for sk, sv in value.value.items():
+                            full_key = f"{key}.{sk}"
+                            vt = self._infer_value_type(sv)
+                            cv = ConfigValue(
+                                value=sv, value_type=vt, comment=None, raw_value=None,
+                            )
+                            if vt == ValueType.INLINE_TABLE:
+                                continue
+                            expanded_section_keys[full_key] = cv
+                    else:
+                        new_section = Section(name=key)
+                        for sk, sv in value.value.items():
+                            vt = self._infer_value_type(sv)
+                            cv = ConfigValue(
+                                value=sv, value_type=vt, comment=None, raw_value=None,
+                            )
+                            new_section.keys[sk] = cv
+                            new_section.key_order.append(sk)
+                        expanded_subs[key] = new_section
+                else:
+                    expanded_section_keys[key] = value
+
+            final_keys = self._get_ordered_keys(
+                expanded_section_keys, list(expanded_section_keys.keys()), self.sort_keys
+            )
+            for key in final_keys:
+                value = expanded_section_keys[key]
+                self._serialize_key_value(
+                    lines, key, value, depth + self.indent, path, allow_dotted_key=True,
+                )
+
+            if final_keys:
                 lines.append("")
-            subsection = section.subsections[sub_name]
-            self._serialize_section(lines, subsection, path + [sub_name], depth + self.indent)
+
+            subsection_order = self._get_ordered_keys(
+                dict(list(section.subsections.items()) + list(expanded_subs.items())),
+                section.subsection_order + list(expanded_subs.keys()),
+                self.sort_sections,
+            )
+            for sub_name in subsection_order:
+                if sub_name in expanded_subs:
+                    subsection = expanded_subs[sub_name]
+                else:
+                    subsection = section.subsections[sub_name]
+                self._serialize_section(
+                    lines, subsection, path + [sub_name], depth + self.indent,
+                    expanded=True,
+                )
+        else:
+            for key in key_order:
+                value = section.keys[key]
+                self._serialize_key_value(
+                    lines, key, value, depth + self.indent, path,
+                )
+
+            subsection_order = self._get_ordered_keys(
+                section.subsections, section.subsection_order, self.sort_sections
+            )
+            for sub_name in subsection_order:
+                if key_order or any(
+                    s.keys or s.subsections for s in section.subsections.values()
+                ):
+                    lines.append("")
+                subsection = section.subsections[sub_name]
+                self._serialize_section(
+                    lines, subsection, path + [sub_name], depth + self.indent,
+                )
 
     def _quote_section_name(self, name: str) -> str:
         """对小节名称中的特殊字符进行引号包裹"""
@@ -865,7 +1154,9 @@ class ConfigSerializer:
         return self._double_quote(name)
 
     def _serialize_key_value(
-        self, lines: List[str], key: str, value: ConfigValue, indent: int
+        self, lines: List[str], key: str, value: ConfigValue, indent: int,
+        section_path: Optional[List[str]] = None,
+        allow_dotted_key: bool = False,
     ):
         """序列化键值对，支持多行数组和多行内联表"""
         indent_str = " " * indent
@@ -873,7 +1164,7 @@ class ConfigSerializer:
         if value.comment and self.preserve_comments and not value.comment.inline:
             lines.append(f"{indent_str}{self.comment_prefix}{value.comment.text}")
 
-        key_str = self._quote_key(key)
+        key_str = self._quote_key(key, allow_dotted=allow_dotted_key)
 
         is_multiline_array = (
             value.value_type == ValueType.ARRAY
@@ -911,9 +1202,10 @@ class ConfigSerializer:
     def _serialize_multiline_array(
         self, lines: List[str], key_str: str, value: ConfigValue, indent: int
     ):
-        """序列化多行数组"""
+        """序列化多行数组，支持内联表多行嵌套"""
         indent_str = " " * indent
         inner_indent = " " * (indent + self.indent)
+        table_inner_indent = " " * (indent + self.indent * 2)
 
         arr = value.value
         if not arr:
@@ -923,14 +1215,73 @@ class ConfigSerializer:
         lines.append(f"{indent_str}{key_str} = [")
 
         for i, item in enumerate(arr):
-            item_str = self._serialize_array_element(item)
             comma = "," if i < len(arr) - 1 else ""
-            lines.append(f"{inner_indent}{item_str}{comma}")
+
+            if isinstance(item, dict) and (
+                self.inline_table_style in ("multi-line", "expand", "expand-dotted")
+                or len(item) > 2
+            ):
+                self._serialize_multiline_table_in_array(
+                    lines, item, indent + self.indent, table_inner_indent, comma
+                )
+            elif isinstance(item, list) and (
+                self.array_style in ("multi-line", "auto")
+                or len(item) > 3
+            ):
+                self._serialize_multiline_nested_array(
+                    lines, item, indent + self.indent, table_inner_indent, comma
+                )
+            else:
+                item_str = self._serialize_array_element(item)
+                lines.append(f"{inner_indent}{item_str}{comma}")
 
         if value.comment and self.preserve_comments and value.comment.inline:
             lines.append(f"{indent_str}]  {self.comment_prefix}{value.comment.text}")
         else:
             lines.append(f"{indent_str}]")
+
+    def _serialize_multiline_table_in_array(
+        self, lines: List[str], table: Dict, indent: int, inner_indent: str, comma: str
+    ):
+        """在多行数组中序列化多行内联表"""
+        indent_str = " " * indent
+        ordered_keys = list(table.keys())
+        if self.sort_keys:
+            ordered_keys = sorted(ordered_keys)
+
+        open_brace_line = f"{indent_str}{{"
+        lines.append(open_brace_line)
+        for j, k in enumerate(ordered_keys):
+            v = table[k]
+            key_str = self._quote_key(k)
+            val_str = self._serialize_array_element(v)
+            sep = "," if j < len(ordered_keys) - 1 else ""
+            lines.append(f"{inner_indent}{key_str} = {val_str}{sep}")
+        close_brace_line = f"{indent_str}}}{comma}"
+        lines.append(close_brace_line)
+
+    def _serialize_multiline_nested_array(
+        self, lines: List[str], arr: List, indent: int, inner_indent: str, comma: str
+    ):
+        """在多行数组中序列化多行嵌套数组"""
+        indent_str = " " * indent
+        table_inner_indent = " " * (indent + self.indent)
+
+        lines.append(f"{indent_str}[")
+        for j, sub_item in enumerate(arr):
+            sep = "," if j < len(arr) - 1 else ""
+            if isinstance(sub_item, dict) and len(sub_item) > 2:
+                self._serialize_multiline_table_in_array(
+                    lines, sub_item, indent + self.indent, table_inner_indent, sep
+                )
+            elif isinstance(sub_item, list) and len(sub_item) > 2:
+                self._serialize_multiline_nested_array(
+                    lines, sub_item, indent + self.indent, table_inner_indent, sep
+                )
+            else:
+                item_str = self._serialize_array_element(sub_item)
+                lines.append(f"{inner_indent}{item_str}{sep}")
+        lines.append(f"{indent_str}]{comma}")
 
     def _serialize_array_element(self, item: Any) -> str:
         """序列化数组的单个元素"""
@@ -1080,11 +1431,127 @@ class ConfigSerializer:
 
         return "{ " + ", ".join(pairs) + " }"
 
-    def _quote_key(self, key: str) -> str:
-        """对键名进行必要的引号包裹"""
+    def _quote_key(self, key: str, allow_dotted: bool = False) -> str:
+        """对键名进行必要的引号包裹，TOML 标准转义"""
         if re.match(r'^[a-zA-Z_][a-zA-Z0-9_\-]*$', key):
             return key
-        return f'"{key}"'
+        if allow_dotted and '.' in key:
+            parts = self._parse_dotted_key_path_for_serialize(key)
+            if len(parts) > 1:
+                quoted_parts = []
+                for p in parts:
+                    if re.match(r'^[a-zA-Z_][a-zA-Z0-9_\-]*$', p):
+                        quoted_parts.append(p)
+                    else:
+                        quoted_parts.append(self._double_quote(p))
+                return '.'.join(quoted_parts)
+        return self._double_quote(key)
+
+    def _parse_dotted_key_path_for_serialize(self, key: str) -> List[str]:
+        """解析 dotted key 路径用于序列化"""
+        def simple_unquote(name: str) -> str:
+            if len(name) >= 2 and name[0] == name[-1] and name[0] in ('"', "'"):
+                quote_char = name[0]
+                result = []
+                escaped = False
+                for i in range(1, len(name) - 1):
+                    ch = name[i]
+                    if escaped:
+                        result.append(ch)
+                        escaped = False
+                    elif ch == '\\' and quote_char == '"':
+                        escaped = True
+                        result.append(ch)
+                    else:
+                        result.append(ch)
+                if escaped:
+                    result.append('\\')
+                return ''.join(result)
+            return name
+
+        if len(key) >= 2:
+            if key[0] == key[-1] and key[0] in ('"', "'"):
+                quote_char = key[0]
+                fully_quoted = True
+                i = 1
+                escaped = False
+                while i < len(key) - 1:
+                    ch = key[i]
+                    if escaped:
+                        escaped = False
+                    elif ch == '\\' and quote_char == '"':
+                        escaped = True
+                    elif ch == quote_char:
+                        fully_quoted = False
+                        break
+                    i += 1
+                if fully_quoted and not escaped:
+                    return [simple_unquote(key)]
+
+        parts: List[str] = []
+        current = []
+        i = 0
+        in_double_quote = False
+        in_single_quote = False
+        escaped = False
+
+        while i < len(key):
+            ch = key[i]
+
+            if escaped:
+                current.append(ch)
+                escaped = False
+                i += 1
+                continue
+
+            if in_double_quote:
+                if ch == '\\':
+                    escaped = True
+                    current.append(ch)
+                elif ch == '"':
+                    in_double_quote = False
+                    current.append(ch)
+                else:
+                    current.append(ch)
+                i += 1
+                continue
+
+            if in_single_quote:
+                if ch == "'":
+                    in_single_quote = False
+                    current.append(ch)
+                else:
+                    current.append(ch)
+                i += 1
+                continue
+
+            if ch == '"':
+                in_double_quote = True
+                current.append(ch)
+                i += 1
+                continue
+            if ch == "'":
+                in_single_quote = True
+                current.append(ch)
+                i += 1
+                continue
+
+            if ch == '.':
+                if current:
+                    parts.append(simple_unquote(''.join(current)))
+                    current = []
+                i += 1
+                continue
+
+            current.append(ch)
+            i += 1
+
+        if current:
+            parts.append(simple_unquote(''.join(current)))
+
+        if not parts:
+            parts = [key]
+        return parts
 
     def _serialize_string(self, value: str) -> str:
         """序列化字符串，根据策略决定是否添加引号"""
@@ -1173,6 +1640,7 @@ def serialize_config(
     array_style: str = "single-line",
     array_multiline_threshold: int = 5,
     inline_table_style: str = "single-line",
+    expand_subsection_threshold: int = 3,
 ) -> str:
     """便捷函数：序列化配置文档
 
@@ -1185,7 +1653,8 @@ def serialize_config(
         indent: 缩进空格数
         array_style: 数组格式 (single-line/multi-line/auto)
         array_multiline_threshold: 自动模式下多行数组的元素数量阈值
-        inline_table_style: 内联表格式 (single-line/multi-line/expand)
+        inline_table_style: 内联表格式 (single-line/multi-line/expand/expand-dotted)
+        expand_subsection_threshold: expand-dotted 模式下使用小节的阈值
     """
     serializer = ConfigSerializer(
         preserve_comments=preserve_comments,
@@ -1196,6 +1665,7 @@ def serialize_config(
         array_style=array_style,
         array_multiline_threshold=array_multiline_threshold,
         inline_table_style=inline_table_style,
+        expand_subsection_threshold=expand_subsection_threshold,
     )
     return serializer.serialize(doc)
 

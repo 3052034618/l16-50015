@@ -959,6 +959,249 @@ def test_serialization_format_options():
     print("✅ 序列化格式选项测试通过")
 
 
+def test_inline_table_expand():
+    """测试内联表展开为小节或 dotted key"""
+    test_section_separator("测试 21: 内联表展开为小节或 dotted key")
+
+    config_text = '''
+[server]
+config = {
+    host = localhost,
+    port = 8080,
+    debug = true,
+    version = 1.0.0
+}
+'''
+    doc = parse_config(config_text)
+    section = doc.get_section(["server"])
+    assert "config" in section.keys
+    cfg = section.keys["config"].value
+    assert cfg["host"] == "localhost"
+    assert cfg["port"] == 8080
+    assert cfg["debug"] == True
+    print("  ✅ 内联表解析正确")
+
+    expanded_section = serialize_config(doc, inline_table_style="expand")
+    print("\n--- expand (小节展开) ---")
+    print(expanded_section)
+    doc_expanded = parse_config(expanded_section)
+    result = config_to_dict(doc_expanded)
+    assert result["server"]["config"]["host"] == "localhost"
+    assert result["server"]["config"]["port"] == 8080
+    assert result["server"]["config"]["debug"] == True
+    print("  ✅ expand 模式往返正确")
+
+    dotted_section = serialize_config(doc, inline_table_style="expand-dotted", expand_subsection_threshold=10)
+    print("\n--- expand-dotted (dotted key 展开) ---")
+    print(dotted_section)
+    doc_dotted = parse_config(dotted_section)
+    result_d = config_to_dict(doc_dotted)
+    assert result_d["server"]["config"]["host"] == "localhost"
+    assert result_d["server"]["config"]["port"] == 8080
+    assert result_d["server"]["config"]["debug"] == True
+    print("  ✅ expand-dotted 模式往返正确")
+
+    print("\n✅ 内联表展开测试通过")
+
+
+def test_dotted_keys():
+    """测试 dotted key 读写支持"""
+    test_section_separator("测试 22: Dotted Key 读写支持")
+
+    config_text = '''
+server.host = localhost
+server.port = 8080
+server.debug = true
+
+database.mysql.host = 127.0.0.1
+database.mysql.port = 3306
+database.mysql.user = root
+
+app.title = My App
+'''
+    doc = parse_config(config_text)
+    result = config_to_dict(doc)
+    print("Parsed structure:")
+    import pprint
+    pprint.pprint(result)
+
+    assert result["server"]["host"] == "localhost"
+    assert result["server"]["port"] == 8080
+    assert result["server"]["debug"] == True
+    assert result["database"]["mysql"]["host"] == "127.0.0.1"
+    assert result["database"]["mysql"]["user"] == "root"
+    print("  ✅ Dotted key 解析正确")
+
+    merge_text = '''
+[server]
+host = example.com
+timeout = 30
+
+port = 9090
+ssl.enabled = true
+'''
+    doc2 = parse_config(merge_text, duplicate_strategy="overwrite")
+    res2 = config_to_dict(doc2)
+    print("\nMerged structure:")
+    pprint.pprint(res2)
+    assert res2["server"]["host"] == "example.com"
+    assert res2["server"]["port"] == 9090
+    assert res2["server"]["timeout"] == 30
+    assert res2["server"]["ssl"]["enabled"] == True
+    print("  ✅ 小节写法和 dotted key 合并正确")
+
+    quoted_dotted = '''
+"user.settings"."preference.color" = blue
+'''
+    doc3 = parse_config(quoted_dotted)
+    res3 = config_to_dict(doc3)
+    print("\nQuoted dotted key result:")
+    pprint.pprint(res3)
+    assert "user.settings" in res3
+    assert res3["user.settings"]["preference.color"] == "blue"
+    print("  ✅ 带引号的 dotted key 解析正确")
+
+    serialized = serialize_config(doc2)
+    doc_rt = parse_config(serialized)
+    res_rt = config_to_dict(doc_rt)
+    assert res_rt == res2
+    print("  ✅ Dotted key 序列化往返正确")
+
+    print("\n✅ Dotted Key 测试通过")
+
+
+def test_array_inline_tables_nested():
+    """测试数组中内联表和多行嵌套结构"""
+    test_section_separator("测试 23: 数组中内联表多行嵌套")
+
+    config_text = '''
+[users]
+list = [
+    {
+        name = "Alice",
+        age = 30,
+        email = "alice@example.com",
+        roles = ["admin", "editor"]
+    },
+    {
+        name = "Bob",
+        age = 25,
+        email = "bob@example.com",
+        roles = ["viewer"]
+    },
+    {
+        name = "Charlie",
+        age = 35,
+        email = "charlie@example.com"
+    }
+]
+
+complex = [
+    [1, 2, 3],
+    [4, 5, 6]
+]
+
+deeply_nested = [
+    {
+        type = group,
+        items = [
+            { id = 1, name = First },
+            { id = 2, name = Second }
+        ]
+    }
+]
+'''
+    doc = parse_config(config_text)
+    result = config_to_dict(doc)
+    print("Parsed:")
+    import pprint
+    pprint.pprint(result)
+
+    users = result["users"]["list"]
+    assert len(users) == 3
+    assert users[0]["name"] == "Alice"
+    assert users[0]["age"] == 30
+    assert users[0]["roles"] == ["admin", "editor"]
+    assert users[1]["name"] == "Bob"
+    assert users[1]["roles"] == ["viewer"]
+    assert users[2]["name"] == "Charlie"
+    print("  ✅ 用户列表解析正确")
+
+    assert result["users"]["complex"] == [[1, 2, 3], [4, 5, 6]]
+    print("  ✅ 嵌套数组解析正确")
+
+    dn = result["users"]["deeply_nested"]
+    assert dn[0]["type"] == "group"
+    assert len(dn[0]["items"]) == 2
+    assert dn[0]["items"][0]["id"] == 1
+    assert dn[0]["items"][1]["name"] == "Second"
+    print("  ✅ 深层嵌套结构解析正确")
+
+    output_multi = serialize_config(doc, array_style="multi-line", inline_table_style="multi-line", indent=2)
+    print("\n--- Multi-line serialization ---")
+    print(output_multi)
+    doc_rt_multi = parse_config(output_multi)
+    result_rt_multi = config_to_dict(doc_rt_multi)
+    assert result_rt_multi["users"]["list"] == users
+    assert result_rt_multi["users"]["complex"] == [[1, 2, 3], [4, 5, 6]]
+    print("  ✅ 多行序列化往返正确")
+
+    output_single = serialize_config(doc, array_style="single-line", inline_table_style="single-line")
+    doc_rt_single = parse_config(output_single)
+    result_rt_single = config_to_dict(doc_rt_single)
+    assert result_rt_single["users"]["list"] == users
+    print("  ✅ 单行序列化往返正确")
+
+    for i, user in enumerate(result_rt_multi["users"]["list"]):
+        print(f"  User[{i}] keys order: {list(user.keys())}")
+        assert list(user.keys()) == list(users[i].keys()), f"User {i} keys order changed!"
+    print("  ✅ 字典键顺序保持正确")
+
+    print("\n✅ 数组中内联表多行嵌套测试通过")
+
+
+def test_special_keys_toml_roundtrip():
+    """测试特殊键名 TOML 标准往返"""
+    test_section_separator("测试 24: 特殊键名 TOML 标准往返")
+
+    config_text = '''
+[test]
+"key with \"quotes\" and = equals" = value1
+"key.with.dots and spaces" = value2
+"key\\\\with\\\\backslashes and 'single' quotes" = value3
+'''
+    doc = parse_config(config_text)
+    section = doc.get_section(["test"])
+
+    expected_keys = [
+        'key with "quotes" and = equals',
+        "key.with.dots and spaces",
+        "key\\with\\backslashes and 'single' quotes",
+    ]
+
+    print("Parsed keys:")
+    for k in section.key_order:
+        print(f"  {repr(k)} = {repr(section.keys[k].value)}")
+        assert k in expected_keys, f"Unexpected key: {repr(k)}"
+
+    output = serialize_config(doc)
+    print("\nSerialized:")
+    print(output)
+
+    assert '\\"' in output, "双引号未被转义!"
+    assert '\\\\' in output, "反斜杠未被转义!"
+    print("  ✅ 输出中特殊字符正确转义")
+
+    doc_rt = parse_config(output)
+    section_rt = doc_rt.get_section(["test"])
+    for k in section.key_order:
+        assert k in section_rt.keys, f"Key {repr(k)} lost in roundtrip"
+        assert section.keys[k].value == section_rt.keys[k].value
+        print(f"  ✅ {repr(k)} -> {repr(section_rt.keys[k].value)} 往返正确")
+
+    print("\n✅ 特殊键名 TOML 标准往返测试通过")
+
+
 def test_parse_errors():
     """测试解析错误"""
     test_section_separator("测试 13: 解析错误处理")
@@ -1011,6 +1254,10 @@ def run_all_tests():
         test_multiline_inline_tables,
         test_serialization_format_options,
         test_dict_to_config,
+        test_inline_table_expand,
+        test_dotted_keys,
+        test_array_inline_tables_nested,
+        test_special_keys_toml_roundtrip,
         test_parse_errors,
     ]
 
