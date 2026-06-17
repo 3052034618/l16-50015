@@ -434,6 +434,231 @@ key = value2
     print("\n✅ 特殊情况测试通过")
 
 
+def test_special_key_names_roundtrip():
+    """测试带特殊字符的键名往返解析"""
+    test_section_separator("测试 14: 特殊键名往返解析")
+
+    config_text = '''[test]
+normal_key = value1
+"key with spaces" = value2
+"key.with.dots" = value3
+"key=with=equals" = value4
+"key\\"with\\"quotes" = value5
+"key-with-dash" = value6
+"key_with_underscore" = value7
+'''
+
+    print("原始配置:")
+    print(config_text)
+
+    doc = parse_config(config_text)
+    section = doc.get_section(["test"])
+
+    print("\n解析后的键名:")
+    for key in section.key_order:
+        print(f"  '{key}' = {repr(section.keys[key].value)}")
+
+    # 验证可以用原始键名直接访问
+    assert section.keys["normal_key"].value == "value1"
+    assert section.keys["key with spaces"].value == "value2"
+    assert section.keys["key.with.dots"].value == "value3"
+    assert section.keys["key=with=equals"].value == "value4"
+    assert section.keys['key"with"quotes'].value == "value5"
+    assert section.keys["key-with-dash"].value == "value6"
+    assert section.keys["key_with_underscore"].value == "value7"
+
+    # 序列化
+    serialized = serialize_config(doc)
+    print("\n序列化结果:")
+    print(serialized)
+
+    # 再次解析
+    doc2 = parse_config(serialized)
+    section2 = doc2.get_section(["test"])
+
+    print("\n再次解析后的键名:")
+    for key in section2.key_order:
+        print(f"  '{key}' = {repr(section2.keys[key].value)}")
+
+    # 验证往返后键名一致
+    for key in section.key_order:
+        assert key in section2.keys, f"键 '{key}' 在往返解析后丢失"
+        assert section.keys[key].value == section2.keys[key].value, \
+            f"键 '{key}' 的值在往返解析后不一致"
+
+    print("\n✅ 特殊键名往返测试通过")
+
+
+def test_special_section_names_roundtrip():
+    """测试带特殊字符的小节名往返解析"""
+    test_section_separator("测试 15: 特殊小节名往返解析")
+
+    config_text = '''[simple]
+key = value
+
+["section with spaces"]
+key1 = value1
+
+["section.with.dots"]
+key2 = value2
+
+["section with \"quotes\""]
+key3 = value3
+
+["section-with-dash"]
+key4 = value4
+
+["parent.child section"]
+key5 = value5
+
+["nested.with \"quotes\".deeply"]
+key6 = value6
+'''
+
+    print("原始配置:")
+    print(config_text)
+
+    doc = parse_config(config_text)
+
+    print("\n解析后的小节:")
+    def print_sections(section, path=""):
+        for name, sub in section.subsections.items():
+            full_path = f"{path}.{name}" if path else name
+            print(f"  [{full_path}]")
+            for key in sub.key_order:
+                print(f"    {key} = {repr(sub.keys[key].value)}")
+            print_sections(sub, full_path)
+
+    print_sections(doc.root)
+
+    # 验证小节存在且可以访问
+    assert doc.get_section(["simple"]) is not None
+    assert doc.get_section(["section with spaces"]) is not None
+    assert doc.get_section(["section.with.dots"]) is not None
+    assert doc.get_section(['section with "quotes"']) is not None
+    assert doc.get_section(["section-with-dash"]) is not None
+    assert doc.get_section(["parent", "child section"]) is not None
+    assert doc.get_section(["nested", 'with "quotes"', "deeply"]) is not None
+
+    # 序列化
+    serialized = serialize_config(doc)
+    print("\n序列化结果:")
+    print(serialized)
+
+    # 再次解析
+    doc2 = parse_config(serialized)
+
+    print("\n再次解析后的小节:")
+    print_sections(doc2.root)
+
+    # 验证往返后小节结构一致
+    def verify_sections(s1, s2, path=""):
+        assert set(s1.subsections.keys()) == set(s2.subsections.keys()), \
+            f"路径 '{path}' 的子小节不一致"
+        for name in s1.subsections:
+            sub1 = s1.subsections[name]
+            sub2 = s2.subsections[name]
+            assert set(sub1.keys.keys()) == set(sub2.keys.keys()), \
+                f"小节 '{path}.{name}' 的键不一致"
+            for key in sub1.keys:
+                assert sub1.keys[key].value == sub2.keys[key].value, \
+                    f"小节 '{path}.{name}' 中键 '{key}' 的值不一致"
+            verify_sections(sub1, sub2, f"{path}.{name}" if path else name)
+
+    verify_sections(doc.root, doc2.root)
+
+    print("\n✅ 特殊小节名往返测试通过")
+
+
+def test_duplicate_section_strategies():
+    """测试重复小节的处理策略"""
+    test_section_separator("测试 16: 重复小节处理策略")
+
+    # ERROR 策略
+    print("ERROR 策略:")
+    config_dup = """[test]
+key1 = value1
+
+[test]
+key2 = value2
+"""
+    try:
+        parse_config(config_dup, duplicate_strategy=DuplicateStrategy.ERROR)
+        print("  ❌ 应该抛出错误")
+    except ConfigParseError as e:
+        print(f"  ✅ 正确抛出错误: {e}")
+
+    # OVERWRITE 策略
+    print("\nOVERWRITE 策略:")
+    doc = parse_config(config_dup, duplicate_strategy=DuplicateStrategy.OVERWRITE)
+    section = doc.get_section(["test"])
+    print(f"  小节中的键: {list(section.keys.keys())}")
+    assert "key2" in section.keys
+    assert "key1" not in section.keys, "OVERWRITE 策略下第一个小节的键应该被清除"
+    assert section.keys["key2"].value == "value2"
+
+    # MERGE 策略
+    print("\nMERGE 策略:")
+    doc = parse_config(config_dup, duplicate_strategy=DuplicateStrategy.MERGE)
+    section = doc.get_section(["test"])
+    print(f"  小节中的键: {list(section.keys.keys())}")
+    assert "key1" in section.keys
+    assert "key2" in section.keys
+    assert section.keys["key1"].value == "value1"
+    assert section.keys["key2"].value == "value2"
+
+    # MERGE 策略 - 重复键合并
+    print("\nMERGE 策略 - 重复键自动合并:")
+    config_merge = """[test]
+items = [1, 2]
+name = first
+
+[test]
+items = [3, 4]
+name = second
+"""
+    doc = parse_config(config_merge, duplicate_strategy=DuplicateStrategy.MERGE)
+    section = doc.get_section(["test"])
+    print(f"  items = {section.keys['items'].value}")
+    print(f"  name = {section.keys['name'].value}")
+    assert section.keys["items"].value == [1, 2, 3, 4]
+    assert section.keys["name"].value == ["first", "second"]
+
+    # 嵌套小节的重复处理
+    print("\n嵌套小节的重复处理:")
+    config_nested = """[parent]
+key1 = value1
+
+[parent.child]
+key2 = value2
+
+[parent]
+key3 = value3
+"""
+    doc = parse_config(config_nested, duplicate_strategy=DuplicateStrategy.MERGE)
+    parent = doc.get_section(["parent"])
+    child = doc.get_section(["parent", "child"])
+    print(f"  parent 键: {list(parent.keys.keys())}")
+    print(f"  parent.child 存在: {child is not None}")
+    assert "key1" in parent.keys
+    assert "key3" in parent.keys
+    assert child is not None
+    assert child.keys["key2"].value == "value2"
+
+    # OVERWRITE 嵌套小节
+    doc_over = parse_config(config_nested, duplicate_strategy=DuplicateStrategy.OVERWRITE)
+    parent_over = doc_over.get_section(["parent"])
+    child_over = doc_over.get_section(["parent", "child"])
+    print(f"\nOVERWRITE 嵌套小节:")
+    print(f"  parent 键: {list(parent_over.keys.keys())}")
+    print(f"  parent.child 存在: {child_over is not None}")
+    assert "key1" not in parent_over.keys
+    assert "key3" in parent_over.keys
+    assert child_over is None, "OVERWRITE 策略下子小节应该被清除"
+
+    print("\n✅ 重复小节处理策略测试通过")
+
+
 def test_dict_to_config():
     """测试字典转配置"""
     test_section_separator("测试 12: 字典转配置对象")
@@ -494,6 +719,9 @@ def test_parse_errors():
         ("无效的行", "invalid_line_without_equals"),
         ("未闭合的数组", "[section]\narr = [1, 2, 3"),
         ("未闭合的内联表", "[section]\ntbl = { a = 1"),
+        ("数组括号不匹配", "[section]\narr = [1, 2, 3}"),
+        ("内联表括号不匹配", "[section]\ntbl = { a = 1 ]"),
+        ("嵌套数组未闭合", "[section]\narr = [[1, 2], [3, 4"),
     ]
 
     for name, config_text in invalid_configs:
@@ -527,6 +755,9 @@ def run_all_tests():
         test_quote_strategies,
         test_round_trip,
         test_special_cases,
+        test_special_key_names_roundtrip,
+        test_special_section_names_roundtrip,
+        test_duplicate_section_strategies,
         test_dict_to_config,
         test_parse_errors,
     ]

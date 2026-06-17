@@ -134,14 +134,15 @@ class ConfigParser:
                 section_path_str = section_match.group(1).strip()
                 section_path = self._parse_section_path(section_path_str)
                 self._current_section_path = section_path
-                self._ensure_section(section_path, pending_comment)
+                self._handle_section(section_path, pending_comment)
                 pending_comment = None
                 continue
 
-            key_value_match = re.match(r'^([^=]+?)\s*=\s*(.+?)\s*$', stripped)
+            key_value_match = re.match(r'^(.+?)\s*=\s*(.+?)\s*$', stripped)
             if key_value_match:
-                key = key_value_match.group(1).strip()
-                value_str = key_value_match.group(2).strip()
+                raw_key, value_str = self._split_key_value(stripped)
+                key = self._unquote_key_name(raw_key)
+                value_str = value_str.strip()
 
                 inline_comment = None
                 comment_pos = self._find_comment_position(value_str)
@@ -205,24 +206,76 @@ class ConfigParser:
         return None
 
     def _parse_section_path(self, path_str: str) -> List[str]:
-        """解析小节路径，支持点号分隔的嵌套小节"""
+        """解析小节路径，支持点号分隔和部分引用
+
+        支持的语法:
+        - [parent.child] → ['parent', 'child']
+        - [parent."child section"] → ['parent', 'child section']
+        - ["section.with.dots"] → ['section.with.dots']  (只有点号，无空格，整体引用)
+        - ["section with spaces"] → ['section with spaces']  (有空格，无点号)
+        - ["parent.child section"] → ['parent', 'child section']  (有点号和空格，分割)
+        - ["nested.with \"quotes\".deeply"] → ['nested', 'with "quotes"', 'deeply']  (有引号和点号，分割)
+        - [a."b.c".d] → ['a', 'b.c', 'd']  (部分引用)
+        """
+        path_str = path_str.strip()
+
+        if len(path_str) >= 2 and path_str[0] == path_str[-1] and path_str[0] in ('"', "'"):
+            quote_char = path_str[0]
+            inner = path_str[1:-1]
+            if quote_char == '"':
+                inner = self._unescape_string(inner)
+
+            has_space = ' ' in inner or '\t' in inner
+            has_internal_quotes = '"' in inner or "'" in inner
+
+            if not has_space and not has_internal_quotes:
+                return [inner]
+
+            return self._split_section_path_by_dots(inner)
+
+        return self._parse_section_path_parts(path_str)
+
+    def _split_section_path_by_dots(self, text: str) -> List[str]:
+        """按点号分割小节路径，每个部分作为原始文本"""
         parts = []
         current = ""
-        in_quote = False
-        quote_char = None
+
+        for ch in text:
+            if ch == '.':
+                if current:
+                    parts.append(current.strip())
+                current = ""
+            else:
+                current += ch
+
+        if current.strip():
+            parts.append(current.strip())
+
+        return parts
+
+    def _parse_section_path_parts(self, path_str: str) -> List[str]:
+        """解析小节路径为多个部分"""
+        parts = []
+        current = ""
+        in_single_quote = False
+        in_double_quote = False
+        current_quoted = False
 
         for ch in path_str:
-            if ch in ('"', "'") and not in_quote:
-                in_quote = True
-                quote_char = ch
+            if ch == "'" and not in_double_quote:
+                in_single_quote = not in_single_quote
+                current_quoted = True
                 current += ch
-            elif ch == quote_char and in_quote:
-                in_quote = False
-                quote_char = None
+            elif ch == '"' and not in_single_quote:
+                in_double_quote = not in_double_quote
+                current_quoted = True
                 current += ch
-            elif ch == '.' and not in_quote:
-                parts.append(self._unquote_section_name(current.strip()))
+            elif ch == '.' and not in_single_quote and not in_double_quote:
+                part = current.strip()
+                if part:
+                    parts.append(self._unquote_section_name(part))
                 current = ""
+                current_quoted = False
             else:
                 current += ch
 
@@ -234,8 +287,122 @@ class ConfigParser:
     def _unquote_section_name(self, name: str) -> str:
         """去除小节名两端的引号"""
         if len(name) >= 2 and name[0] == name[-1] and name[0] in ('"', "'"):
-            return name[1:-1]
+            quote_char = name[0]
+            content = name[1:-1]
+            if quote_char == '"':
+                content = self._unescape_string(content)
+            return content
         return name
+
+    def _unquote_key_name(self, name: str) -> str:
+        """去除键名两端的引号，处理转义字符"""
+        if len(name) >= 2 and name[0] == name[-1] and name[0] in ('"', "'"):
+            quote_char = name[0]
+            content = name[1:-1]
+            if quote_char == '"':
+                content = self._unescape_string(content)
+            return content
+        return name
+
+    def _unescape_string(self, content: str) -> str:
+        """处理字符串转义字符"""
+        result = []
+        i = 0
+        while i < len(content):
+            if content[i] == '\\' and i + 1 < len(content):
+                next_char = content[i + 1]
+                escape_map = {
+                    'n': '\n', 't': '\t', 'r': '\r',
+                    '"': '"', '\\': '\\', "'": "'", '0': '\0',
+                }
+                if next_char in escape_map:
+                    result.append(escape_map[next_char])
+                else:
+                    result.append('\\')
+                    result.append(next_char)
+                i += 2
+            else:
+                result.append(content[i])
+                i += 1
+        return ''.join(result)
+
+    def _split_key_value(self, line: str) -> Tuple[str, str]:
+        """智能分割键值对，正确处理带引号的键名中的等号"""
+        in_single_quote = False
+        in_double_quote = False
+
+        for i, ch in enumerate(line):
+            if ch == "'" and not in_double_quote:
+                in_single_quote = not in_single_quote
+            elif ch == '"' and not in_single_quote:
+                in_double_quote = not in_double_quote
+            elif ch == '=' and not in_single_quote and not in_double_quote:
+                return line[:i].rstrip(), line[i + 1:].lstrip()
+
+        raise ConfigParseError(
+            f"第 {self._line_number} 行: 键值对格式错误，缺少 '=': {line}"
+        )
+
+    def _handle_section(self, path: List[str], comment: Optional[Comment] = None) -> Section:
+        """处理小节，根据重复策略处理已存在的小节"""
+        existing = self._get_section_if_exists(path)
+        if existing is not None:
+            if self.duplicate_strategy == DuplicateStrategy.ERROR:
+                raise ConfigParseError(
+                    f"第 {self._line_number} 行: 重复的小节 '{'.'.join(path)}'"
+                )
+            elif self.duplicate_strategy == DuplicateStrategy.OVERWRITE:
+                    parent = self._get_section_parent(path)
+                    name = path[-1]
+                    new_section = Section(name=name)
+                    if comment:
+                        new_section.comment = comment
+                    parent.subsections[name] = new_section
+                    return new_section
+            elif self.duplicate_strategy == DuplicateStrategy.MERGE:
+                if comment and not existing.comment:
+                    existing.comment = comment
+                return existing
+        return self._ensure_section(path, comment)
+
+    def _get_section_if_exists(self, path: List[str]) -> Optional[Section]:
+        """检查小节是否存在，存在则返回"""
+        current = self._doc.root
+        for name in path:
+            if name not in current.subsections:
+                return None
+            current = current.subsections[name]
+        return current
+
+    def _get_section_parent(self, path: List[str]) -> Section:
+        """获取小节的父小节"""
+        current = self._doc.root
+        for name in path[:-1]:
+            current = current.subsections[name]
+        return current
+
+    def _check_bracket_match(self, value_str: str) -> bool:
+        """检查括号是否匹配"""
+        in_single_quote = False
+        in_double_quote = False
+        bracket_stack = []
+
+        bracket_pairs = {']': '[', '}': '{'}
+
+        for ch in value_str:
+            if ch == "'" and not in_double_quote:
+                in_single_quote = not in_single_quote
+            elif ch == '"' and not in_single_quote:
+                in_double_quote = not in_double_quote
+            elif not in_single_quote and not in_double_quote:
+                if ch in '[{':
+                    bracket_stack.append(ch)
+                elif ch in ']}':
+                    if not bracket_stack or bracket_stack[-1] != bracket_pairs[ch]:
+                        return False
+                    bracket_stack.pop()
+
+        return len(bracket_stack) == 0
 
     def _ensure_section(self, path: List[str], comment: Optional[Comment] = None) -> Section:
         """确保指定路径的小节存在，不存在则创建"""
@@ -302,11 +469,19 @@ class ConfigParser:
         if not value_str:
             return "", ValueType.STRING
 
-        if value_str.startswith('{') and value_str.endswith('}'):
-            return self._parse_inline_table(value_str)
+        if value_str.startswith('{'):
+            if value_str.endswith('}') and self._check_bracket_match(value_str):
+                return self._parse_inline_table(value_str)
+            raise ConfigParseError(
+                f"第 {self._line_number} 行: 内联表格式错误，缺少闭合的 '}}' 或括号不匹配: {value_str}"
+            )
 
-        if value_str.startswith('[') and value_str.endswith(']'):
-            return self._parse_array(value_str)
+        if value_str.startswith('['):
+            if value_str.endswith(']') and self._check_bracket_match(value_str):
+                return self._parse_array(value_str)
+            raise ConfigParseError(
+                f"第 {self._line_number} 行: 数组格式错误，缺少闭合的 ']' 或括号不匹配: {value_str}"
+            )
 
         if (value_str.startswith('"') and value_str.endswith('"')) or \
            (value_str.startswith("'") and value_str.endswith("'")):
@@ -341,33 +516,7 @@ class ConfigParser:
         content = value_str[1:-1]
 
         if quote_char == '"':
-            result = []
-            i = 0
-            while i < len(content):
-                if content[i] == '\\' and i + 1 < len(content):
-                    next_char = content[i + 1]
-                    if next_char == 'n':
-                        result.append('\n')
-                    elif next_char == 't':
-                        result.append('\t')
-                    elif next_char == 'r':
-                        result.append('\r')
-                    elif next_char == '"':
-                        result.append('"')
-                    elif next_char == '\\':
-                        result.append('\\')
-                    elif next_char == "'":
-                        result.append("'")
-                    elif next_char == '0':
-                        result.append('\0')
-                    else:
-                        result.append('\\')
-                        result.append(next_char)
-                    i += 2
-                else:
-                    result.append(content[i])
-                    i += 1
-            content = ''.join(result)
+            content = self._unescape_string(content)
 
         return content, ValueType.STRING
 
@@ -546,7 +695,7 @@ class ConfigSerializer:
         """对小节名称中的特殊字符进行引号包裹"""
         if re.match(r'^[a-zA-Z_][a-zA-Z0-9_\-]*$', name):
             return name
-        return f'"{name}"'
+        return self._double_quote(name)
 
     def _serialize_key_value(
         self, lines: List[str], key: str, value: ConfigValue, indent: int
@@ -557,12 +706,13 @@ class ConfigSerializer:
         if value.comment and self.preserve_comments and not value.comment.inline:
             lines.append(f"{indent_str}{self.comment_prefix}{value.comment.text}")
 
+        key_str = self._quote_key(key)
         serialized_value = self._serialize_value(value)
 
         if value.comment and self.preserve_comments and value.comment.inline:
-            line = f"{indent_str}{key} = {serialized_value}  {self.comment_prefix}{value.comment.text}"
+            line = f"{indent_str}{key_str} = {serialized_value}  {self.comment_prefix}{value.comment.text}"
         else:
-            line = f"{indent_str}{key} = {serialized_value}"
+            line = f"{indent_str}{key_str} = {serialized_value}"
 
         lines.append(line)
 
