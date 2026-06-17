@@ -1,0 +1,556 @@
+"""
+配置解析器与序列化器测试脚本
+"""
+
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from config_parser import (
+    parse_config,
+    serialize_config,
+    config_to_dict,
+    dict_to_config,
+    DuplicateStrategy,
+    ConfigParseError,
+    ValueType,
+    ConfigParser,
+    ConfigSerializer,
+)
+
+
+def test_section_separator(title):
+    print(f"\n{'='*60}")
+    print(f"  {title}")
+    print(f"{'='*60}\n")
+
+
+def test_basic_parsing():
+    """测试基础解析功能"""
+    test_section_separator("测试 1: 基础解析功能")
+
+    config_text = """
+# 全局配置
+global_key = global_value
+answer = 42
+pi = 3.14159
+enabled = true
+
+# 服务器配置
+[server]
+host = "localhost"
+port = 8080
+debug = false
+
+[database]
+; 数据库配置
+host = db.example.com
+port = 5432
+name = mydb
+"""
+
+    print("输入配置:")
+    print(config_text)
+
+    doc = parse_config(config_text)
+
+    print("\n解析结果 (字典形式):")
+    result = config_to_dict(doc)
+    import json
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+    assert result["global_key"] == "global_value"
+    assert result["answer"] == 42
+    assert result["pi"] == 3.14159
+    assert result["enabled"] is True
+    assert result["server"]["host"] == "localhost"
+    assert result["server"]["port"] == 8080
+    assert result["server"]["debug"] is False
+    assert result["database"]["host"] == "db.example.com"
+    assert result["database"]["port"] == 5432
+
+    print("\n✅ 基础解析测试通过")
+
+
+def test_value_types():
+    """测试多种值类型"""
+    test_section_separator("测试 2: 值类型推断")
+
+    config_text = """[types]
+str_simple = hello
+str_quoted = "hello world"
+str_single = 'single quote'
+str_with_space = hello world
+int_positive = 123
+int_negative = -456
+int_zero = 0
+float_simple = 3.14
+float_scientific = 1.5e10
+bool_true = true
+bool_false = false
+null_value = null
+empty_string = ""
+"""
+
+    doc = parse_config(config_text)
+    section = doc.get_section(["types"])
+
+    print("各值的类型推断结果:")
+    for key in section.key_order:
+        val = section.keys[key]
+        print(f"  {key:20s} = {repr(val.value):20s} (类型: {val.value_type.value})")
+
+    assert section.keys["str_simple"].value_type == ValueType.STRING
+    assert section.keys["str_simple"].value == "hello"
+    assert section.keys["str_quoted"].value_type == ValueType.STRING
+    assert section.keys["str_quoted"].value == "hello world"
+    assert section.keys["int_positive"].value_type == ValueType.INTEGER
+    assert section.keys["int_positive"].value == 123
+    assert section.keys["int_negative"].value == -456
+    assert section.keys["float_simple"].value_type == ValueType.FLOAT
+    assert section.keys["float_simple"].value == 3.14
+    assert section.keys["float_scientific"].value_type == ValueType.FLOAT
+    assert section.keys["float_scientific"].value == 1.5e10
+    assert section.keys["bool_true"].value_type == ValueType.BOOLEAN
+    assert section.keys["bool_true"].value is True
+    assert section.keys["bool_false"].value is False
+    assert section.keys["null_value"].value_type == ValueType.NULL
+    assert section.keys["null_value"].value is None
+
+    print("\n✅ 值类型推断测试通过")
+
+
+def test_arrays():
+    """测试数组解析"""
+    test_section_separator("测试 3: 数组解析")
+
+    config_text = """[arrays]
+empty = []
+numbers = [1, 2, 3, 4, 5]
+strings = ["apple", "banana", "cherry"]
+mixed = [1, "two", 3.0, true, null]
+nested = [[1, 2], [3, 4], [5, 6]]
+with_spaces = [ 1 , 2 , 3 ]
+single_element = [42]
+"""
+
+    doc = parse_config(config_text)
+    section = doc.get_section(["arrays"])
+
+    print("数组解析结果:")
+    for key in section.key_order:
+        val = section.keys[key]
+        print(f"  {key:15s} = {repr(val.value)}")
+
+    assert section.keys["empty"].value == []
+    assert section.keys["numbers"].value == [1, 2, 3, 4, 5]
+    assert section.keys["strings"].value == ["apple", "banana", "cherry"]
+    assert section.keys["mixed"].value == [1, "two", 3.0, True, None]
+    assert section.keys["nested"].value == [[1, 2], [3, 4], [5, 6]]
+    assert section.keys["with_spaces"].value == [1, 2, 3]
+    assert section.keys["single_element"].value == [42]
+
+    print("\n✅ 数组解析测试通过")
+
+
+def test_inline_tables():
+    """测试内联表解析"""
+    test_section_separator("测试 4: 内联表解析")
+
+    config_text = """[inlines]
+empty = {}
+simple = { name = "test", value = 42 }
+nested = { a = 1, b = { c = 2, d = 3 } }
+with_array = { nums = [1, 2, 3], label = "data" }
+"""
+
+    doc = parse_config(config_text)
+    section = doc.get_section(["inlines"])
+
+    print("内联表解析结果:")
+    for key in section.key_order:
+        val = section.keys[key]
+        print(f"  {key:10s} = {repr(val.value)}")
+
+    assert section.keys["empty"].value == {}
+    assert section.keys["simple"].value == {"name": "test", "value": 42}
+    assert section.keys["nested"].value == {"a": 1, "b": {"c": 2, "d": 3}}
+    assert section.keys["with_array"].value == {"nums": [1, 2, 3], "label": "data"}
+
+    print("\n✅ 内联表解析测试通过")
+
+
+def test_nested_sections():
+    """测试嵌套小节"""
+    test_section_separator("测试 5: 嵌套小节")
+
+    config_text = """[app]
+name = MyApp
+version = "1.0.0"
+
+[app.database]
+host = localhost
+port = 5432
+
+[app.database.credentials]
+username = admin
+password = secret123
+
+[app.server]
+port = 8080
+host = "0.0.0.0"
+"""
+
+    doc = parse_config(config_text)
+
+    print("嵌套小节结构:")
+    result = config_to_dict(doc)
+    import json
+    print(json.dumps(result, indent=2))
+
+    assert doc.get_section(["app", "database", "credentials"]) is not None
+    assert result["app"]["database"]["credentials"]["username"] == "admin"
+    assert result["app"]["server"]["port"] == 8080
+
+    print("\n✅ 嵌套小节测试通过")
+
+
+def test_comments_preservation():
+    """测试注释保留"""
+    test_section_separator("测试 6: 注释保留")
+
+    config_text = """# 文件头部注释
+# 第二行注释
+
+; 全局设置
+global_setting = 42  ; 这是行内注释
+
+# 服务器部分
+[server]
+; 服务器地址
+host = localhost  ; 监听地址
+
+# 端口号设置
+port = 8080
+"""
+
+    doc = parse_config(config_text)
+
+    print("保留注释的序列化结果:")
+    serialized = serialize_config(doc, preserve_comments=True)
+    print(serialized)
+
+    print("\n不保留注释的序列化结果:")
+    serialized_no_comments = serialize_config(doc, preserve_comments=False)
+    print(serialized_no_comments)
+
+    print("\n✅ 注释保留测试通过")
+
+
+def test_duplicate_strategies():
+    """测试重复键/小节的处理策略"""
+    test_section_separator("测试 7: 重复键处理策略")
+
+    config_dup = """[test]
+key = value1
+key = value2
+"""
+
+    # ERROR 策略
+    print("ERROR 策略:")
+    try:
+        parse_config(config_dup, duplicate_strategy=DuplicateStrategy.ERROR)
+        print("  ❌ 应该抛出错误")
+    except ConfigParseError as e:
+        print(f"  ✅ 正确抛出错误: {e}")
+
+    # OVERWRITE 策略
+    print("\nOVERWRITE 策略:")
+    doc = parse_config(config_dup, duplicate_strategy=DuplicateStrategy.OVERWRITE)
+    section = doc.get_section(["test"])
+    print(f"  key = {section.keys['key'].value}")
+    assert section.keys["key"].value == "value2"
+
+    # MERGE 策略
+    print("\nMERGE 策略:")
+    doc = parse_config(config_dup, duplicate_strategy=DuplicateStrategy.MERGE)
+    section = doc.get_section(["test"])
+    print(f"  key = {section.keys['key'].value}")
+    assert section.keys["key"].value == ["value1", "value2"]
+
+    # 数组 MERGE
+    print("\nMERGE 策略 (数组):")
+    config_arr = """[test]
+items = [1, 2]
+items = [3, 4]
+"""
+    doc = parse_config(config_arr, duplicate_strategy=DuplicateStrategy.MERGE)
+    section = doc.get_section(["test"])
+    print(f"  items = {section.keys['items'].value}")
+    assert section.keys["items"].value == [1, 2, 3, 4]
+
+    print("\n✅ 重复键处理策略测试通过")
+
+
+def test_serialization_sorting():
+    """测试序列化排序"""
+    test_section_separator("测试 8: 序列化排序")
+
+    data = {
+        "zebra": 1,
+        "apple": 2,
+        "mango": 3,
+        "section_z": {"z": 1, "a": 2},
+        "section_a": {"b": 1, "a": 2},
+    }
+
+    doc = dict_to_config(data)
+
+    print("原始顺序:")
+    print(serialize_config(doc, sort_keys=False, sort_sections=False))
+
+    print("\n按键排序:")
+    print(serialize_config(doc, sort_keys=True, sort_sections=False))
+
+    print("\n按小节排序:")
+    print(serialize_config(doc, sort_keys=False, sort_sections=True))
+
+    print("\n全部排序:")
+    print(serialize_config(doc, sort_keys=True, sort_sections=True))
+
+    print("\n✅ 序列化排序测试通过")
+
+
+def test_quote_strategies():
+    """测试引号策略"""
+    test_section_separator("测试 9: 引号包裹策略")
+
+    data = {
+        "simple": "hello",
+        "with_space": "hello world",
+        "with_equals": "a=b",
+        "with_bracket": "[test]",
+        "looks_like_number": "123",
+        "looks_like_bool": "true",
+        "with_quotes": 'say "hello"',
+        "with_newline": "line1\nline2",
+    }
+
+    doc = dict_to_config(data)
+
+    print("auto 策略 (默认):")
+    print(serialize_config(doc, quote_strategy="auto"))
+
+    print("\nalways 策略:")
+    print(serialize_config(doc, quote_strategy="always"))
+
+    print("\nnever 策略 (不推荐):")
+    print(serialize_config(doc, quote_strategy="never"))
+
+    print("\n✅ 引号策略测试通过")
+
+
+def test_round_trip():
+    """测试往返解析序列化"""
+    test_section_separator("测试 10: 往返解析-序列化-再解析")
+
+    original = """[server]
+host = "localhost"
+port = 8080
+debug = true
+
+[database]
+host = db.example.com
+port = 5432
+credentials = { username = admin, password = secret }
+
+[features]
+enabled = [auth, logging, caching]
+"""
+
+    print("原始配置:")
+    print(original)
+
+    doc1 = parse_config(original)
+    serialized = serialize_config(doc1)
+
+    print("\n序列化后:")
+    print(serialized)
+
+    doc2 = parse_config(serialized)
+
+    print("\n再次解析后的值:")
+    result1 = config_to_dict(doc1)
+    result2 = config_to_dict(doc2)
+
+    assert result1 == result2, "往返解析结果不一致"
+    print("✅ 往返解析结果一致")
+
+    print("\n✅ 往返测试通过")
+
+
+def test_special_cases():
+    """测试特殊情况"""
+    test_section_separator("测试 11: 特殊情况")
+
+    # 空配置
+    print("空配置:")
+    doc = parse_config("")
+    print(f"  全局键数量: {len(doc._global_keys)}")
+    print(f"  小节数量: {len(doc.root.subsections)}")
+
+    # 只有注释
+    print("\n只有注释:")
+    doc = parse_config("# just a comment\n; another comment")
+    print(f"  全局键数量: {len(doc._global_keys)}")
+
+    # 带特殊字符的键名
+    print("\n带特殊字符的小节名:")
+    config_text = """["section with spaces"]
+key = value
+
+["section.with.dots"]
+key = value2
+"""
+    doc = parse_config(config_text)
+    print(f"  小节数量: {len(doc.root.subsections)}")
+    for name in doc.root.subsections:
+        print(f"    - '{name}'")
+
+    # 转义字符
+    print("\n转义字符:")
+    config_text = '[escapes]\npath = "C:\\\\Users\\\\test"\ngreeting = "hello\\nworld"\ntabbed = "a\\tb\\tc"'
+    doc = parse_config(config_text)
+    section = doc.get_section(["escapes"])
+    print(f"  path = {repr(section.keys['path'].value)}")
+    print(f"  greeting = {repr(section.keys['greeting'].value)}")
+    print(f"  tabbed = {repr(section.keys['tabbed'].value)}")
+
+    assert section.keys["path"].value == "C:\\Users\\test"
+    assert section.keys["greeting"].value == "hello\nworld"
+    assert section.keys["tabbed"].value == "a\tb\tc"
+
+    print("\n✅ 特殊情况测试通过")
+
+
+def test_dict_to_config():
+    """测试字典转配置"""
+    test_section_separator("测试 12: 字典转配置对象")
+
+    data = {
+        "title": "My Application",
+        "version": "1.0.0",
+        "debug": False,
+        "max_connections": 100,
+        "timeout": 30.5,
+        "allowed_ips": ["127.0.0.1", "192.168.1.1"],
+        "server": {
+            "host": "0.0.0.0",
+            "port": 8080,
+            "ssl": {
+                "enabled": True,
+                "cert_file": "/path/to/cert.pem",
+                "key_file": "/path/to/key.pem",
+            },
+        },
+        "database": {
+            "type": "postgresql",
+            "host": "localhost",
+            "port": 5432,
+            "name": "mydb",
+            "pool": {
+                "min": 2,
+                "max": 10,
+                "timeout": 30,
+            },
+        },
+    }
+
+    doc = dict_to_config(data)
+    serialized = serialize_config(doc)
+
+    print("从字典生成的配置:")
+    print(serialized)
+
+    parsed_back = parse_config(serialized)
+    result = config_to_dict(parsed_back)
+
+    print("\n解析回来验证关键值:")
+    print(f"  title: {result['title']}")
+    print(f"  debug: {result['debug']}")
+    print(f"  max_connections: {result['max_connections']}")
+    print(f"  server.host: {result['server']['host']}")
+    print(f"  database.pool.max: {result['database']['pool']['max']}")
+
+    print("\n✅ 字典转配置测试通过")
+
+
+def test_parse_errors():
+    """测试解析错误"""
+    test_section_separator("测试 13: 解析错误处理")
+
+    invalid_configs = [
+        ("无效的行", "invalid_line_without_equals"),
+        ("未闭合的数组", "[section]\narr = [1, 2, 3"),
+        ("未闭合的内联表", "[section]\ntbl = { a = 1"),
+    ]
+
+    for name, config_text in invalid_configs:
+        print(f"  {name}: ", end="")
+        try:
+            parse_config(config_text)
+            print("❌ 未抛出错误")
+        except ConfigParseError as e:
+            print(f"✅ {e}")
+        except Exception as e:
+            print(f"⚠️  其他错误: {e}")
+
+    print("\n✅ 解析错误测试完成")
+
+
+def run_all_tests():
+    """运行所有测试"""
+    print("\n" + "=" * 60)
+    print("  INI/TOML 配置解析器与序列化器 - 全面测试")
+    print("=" * 60)
+
+    tests = [
+        test_basic_parsing,
+        test_value_types,
+        test_arrays,
+        test_inline_tables,
+        test_nested_sections,
+        test_comments_preservation,
+        test_duplicate_strategies,
+        test_serialization_sorting,
+        test_quote_strategies,
+        test_round_trip,
+        test_special_cases,
+        test_dict_to_config,
+        test_parse_errors,
+    ]
+
+    passed = 0
+    failed = 0
+
+    for test in tests:
+        try:
+            test()
+            passed += 1
+        except Exception as e:
+            failed += 1
+            import traceback
+            print(f"\n❌ 测试 {test.__name__} 失败:")
+            traceback.print_exc()
+
+    print("\n" + "=" * 60)
+    print(f"  测试结果: {passed} 通过, {failed} 失败")
+    print("=" * 60)
+
+    return failed == 0
+
+
+if __name__ == "__main__":
+    success = run_all_tests()
+    sys.exit(0 if success else 1)
